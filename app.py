@@ -1,0 +1,438 @@
+import hashlib
+from io import BytesIO
+
+import pandas as pd
+import streamlit as st
+import torch
+from PIL import Image
+from rembg import remove
+
+from models.model_loader import (
+    get_device,
+    load_resnet_model,
+    load_vit_model,
+    load_rembg_session,
+)
+from models.predictor import predict_resnet, predict_vit
+from processing.background import BACKGROUND_COLORS, create_background
+from experiments.experiment import run_background_experiment
+from visualization.explainability import make_gradcam_overlay
+
+# --------------------------------------------------
+# 1. SAYFA AYARLARI VE MODELLER
+# --------------------------------------------------
+
+st.set_page_config(
+    page_title="Background Bias Analyzer",
+    page_icon="🔎",
+    layout="wide",
+)
+
+st.title("🔎 Background Bias Analyzer")
+st.write(
+    "Görüntü sınıflandırma modelinin arka plan "
+    "değişikliğinden nasıl etkilendiğini incele."
+)
+
+device = get_device()
+
+with st.spinner("ResNet-50 modeli hazırlanıyor..."):
+    model, preprocess, categories = load_resnet_model(device)
+
+with st.spinner("Vision Transformer modeli hazırlanıyor..."):
+    vit_model, vit_preprocess, vit_categories = load_vit_model(device)
+
+if device.type == "cuda":
+    st.success(f"GPU aktif: {torch.cuda.get_device_name(0)}")
+else:
+    st.info("CPU modu aktif.")
+
+# --------------------------------------------------
+# 2. GÖRÜNTÜ YÜKLE
+# --------------------------------------------------
+
+st.header("1. Görüntü yükle")
+
+uploaded_file = st.file_uploader(
+    "Bir nesne içeren fotoğraf seç",
+    type=["jpg", "jpeg", "png", "webp"],
+)
+
+if uploaded_file is None:
+    st.info("Başlamak için yukarıdan bir fotoğraf yükle.")
+    st.stop()
+
+image_bytes = uploaded_file.getvalue()
+image_id = hashlib.sha256(image_bytes).hexdigest()
+image = Image.open(BytesIO(image_bytes)).convert("RGB")
+
+if st.session_state.get("image_id") != image_id:
+    st.session_state["image_id"] = image_id
+    for key in (
+        "cutout",
+        "gradcam_data",
+        "experiment_results",
+        "experiment_image_id",
+    ):
+        st.session_state.pop(key, None)
+
+st.header("2. Orijinal görüntü")
+st.image(image, width="stretch")
+
+with st.spinner("Orijinal görüntü ResNet-50 ile sınıflandırılıyor..."):
+    original_results, original_scores = predict_resnet(
+        image, model, preprocess, categories, device
+    )
+
+with st.spinner("Orijinal görüntü ViT ile sınıflandırılıyor..."):
+    vit_original_results, vit_original_scores = predict_vit(
+        image, vit_model, vit_preprocess, vit_categories, device
+    )
+
+st.subheader("ResNet-50: Orijinal görüntünün ilk 3 tahmini")
+cols = st.columns(3)
+for col, result in zip(cols, original_results):
+    col.metric(result["class"], f'{result["confidence"] * 100:.2f}%')
+
+st.subheader("Vision Transformer (ViT): Orijinal görüntünün ilk 3 tahmini")
+vit_cols = st.columns(3)
+for col, result in zip(vit_cols, vit_original_results):
+    col.metric(result["class"], f'{result["confidence"] * 100:.2f}%')
+
+# --------------------------------------------------
+# 3. ARKA PLANI KALDIR
+# --------------------------------------------------
+
+st.header("3. Nesneyi arka plandan ayır")
+
+if st.button("Arka planı kaldır", type="primary"):
+    try:
+        with st.spinner("Arka plan kaldırılıyor..."):
+            session = load_rembg_session()
+            cutout = remove(image, session=session).convert("RGBA")
+            st.session_state["cutout"] = cutout
+            st.session_state.pop("gradcam_data", None)
+    except Exception as error:
+        st.error(f"Arka plan kaldırma başarısız: {error}")
+
+if "cutout" not in st.session_state:
+    st.stop()
+
+cutout = st.session_state["cutout"]
+st.image(
+    cutout,
+    caption="Arka planı kaldırılmış nesne",
+    width="stretch",
+)
+
+# --------------------------------------------------
+# 4. OTOMATİK ÇOKLU ARKA PLAN DENEYİ
+# --------------------------------------------------
+
+st.header("4. Otomatik çoklu arka plan deneyi")
+st.write(
+    "Aynı nesneyi altı farklı arka planda hem ResNet-50 "
+    "hem de ViT ile test et."
+)
+
+if st.button("6 arka planın tamamını test et"):
+    progress = st.progress(0)
+    status = st.empty()
+
+    try:
+        resnet_df, vit_df = run_background_experiment(
+            cutout=cutout,
+            background_colors=BACKGROUND_COLORS,
+            original_label=original_results[0]["class"],
+            original_confidence=original_scores[original_results[0]["class"]],
+            vit_original_label=vit_original_results[0]["class"],
+            vit_original_confidence=vit_original_scores[
+                vit_original_results[0]["class"]
+            ],
+            resnet_predict_fn=lambda img: predict_resnet(
+                img, model, preprocess, categories, device
+            ),
+            vit_predict_fn=lambda img: predict_vit(
+                img, vit_model, vit_preprocess, vit_categories, device
+            ),
+            progress_callback=lambda fraction, message: (
+                progress.progress(fraction),
+                status.write(message),
+            ),
+        )
+
+        # Sonuçları session_state içinde tutuyoruz.
+        # Streamlit her etkileşimde dosyayı baştan çalıştırdığı için bu önemli.
+        st.session_state["experiment_results"] = {
+            "resnet": resnet_df,
+            "vit": vit_df,
+        }
+        st.session_state["experiment_image_id"] = image_id
+        status.success("Bütün arka plan testleri tamamlandı!")
+
+    except Exception as error:
+        st.error(f"Çoklu arka plan deneyi başarısız: {error}")
+
+if (
+    "experiment_results" in st.session_state
+    and st.session_state.get("experiment_image_id") == image_id
+):
+    saved_results = st.session_state["experiment_results"]
+    experiment_df = saved_results["resnet"]
+    vit_experiment_df = saved_results["vit"]
+
+    st.subheader("ResNet-50 - Arka Plan Deneyleri")
+    changed_count = (experiment_df["Tahmin değişti mi?"] == "Evet").sum()
+    col1, col2 = st.columns(2)
+    col1.metric("Test edilen arka plan", len(experiment_df))
+    col2.metric("Tahmini değişen arka plan", int(changed_count))
+    st.dataframe(experiment_df, hide_index=True, width="stretch")
+
+    st.subheader("Vision Transformer (ViT) - Arka Plan Deneyleri")
+    vit_changed_count = (
+        vit_experiment_df["Tahmin değişti mi?"] == "Evet"
+    ).sum()
+    col1, col2 = st.columns(2)
+    col1.metric("Test edilen arka plan", len(vit_experiment_df))
+    col2.metric("Tahmini değişen arka plan", int(vit_changed_count))
+    st.dataframe(vit_experiment_df, hide_index=True, width="stretch")
+
+    combined_df = pd.concat(
+        [
+            experiment_df.assign(Model="ResNet-50"),
+            vit_experiment_df.assign(Model="ViT-B/16"),
+        ],
+        ignore_index=True,
+    )
+    st.download_button(
+        "İki modelin çoklu deney sonuçlarını CSV indir",
+        data=combined_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="multi_background_model_comparison.csv",
+        mime="text/csv",
+        key="multi_background_csv",
+    )
+
+# --------------------------------------------------
+# 5. TEK ARKA PLAN SEÇİMİ
+# --------------------------------------------------
+
+st.header("5. Yeni arka plan seç")
+
+background_name = st.selectbox(
+    "Arka plan rengi",
+    list(BACKGROUND_COLORS.keys()),
+)
+background = create_background(cutout, BACKGROUND_COLORS[background_name])
+
+col1, col2 = st.columns(2)
+with col1:
+    st.image(image, caption="Orijinal", width="stretch")
+with col2:
+    st.image(
+        background,
+        caption=f"{background_name} arka plan",
+        width="stretch",
+    )
+
+# --------------------------------------------------
+# 6. RESNET TAHMİNLERİNİ KARŞILAŞTIR
+# --------------------------------------------------
+
+with st.spinner("Yeni görüntü ResNet-50 ile sınıflandırılıyor..."):
+    changed_results, changed_scores = predict_resnet(
+        background, model, preprocess, categories, device
+    )
+
+st.header("6. ResNet-50 tahminlerini karşılaştır")
+col1, col2 = st.columns(2)
+
+with col1:
+    st.subheader("Orijinal görüntü")
+    for result in original_results:
+        st.write(
+            f'**{result["class"]}** — '
+            f'{result["confidence"] * 100:.2f}%'
+        )
+
+with col2:
+    st.subheader("Yeni arka plan")
+    for result in changed_results:
+        st.write(
+            f'**{result["class"]}** — '
+            f'{result["confidence"] * 100:.2f}%'
+        )
+
+original_top = original_results[0]
+changed_top = changed_results[0]
+original_label = original_top["class"]
+changed_label = changed_top["class"]
+
+top_difference = (
+    changed_top["confidence"] - original_top["confidence"]
+) * 100
+same_class_difference = (
+    changed_scores[original_label] - original_scores[original_label]
+) * 100
+
+st.header("7. Güven puanı analizi")
+col1, col2, col3 = st.columns(3)
+col1.metric("Orijinal en yüksek puan", f'{original_top["confidence"] * 100:.2f}%')
+col2.metric("Yeni en yüksek puan", f'{changed_top["confidence"] * 100:.2f}%')
+col3.metric("En yüksek puan farkı", f"{top_difference:+.2f} yüzde puan")
+
+if original_label == changed_label:
+    st.success(f"İlk tahmin değişmedi: {original_label}")
+else:
+    st.warning(f"İlk tahmin değişti: {original_label} → {changed_label}")
+
+st.write(
+    f"Orijinal sınıf olan **{original_label}** için puan değişimi: "
+    f"**{same_class_difference:+.2f} yüzde puan**."
+)
+
+# --------------------------------------------------
+# 8. GRAFİK
+# --------------------------------------------------
+
+st.header("8. ResNet-50 sınıf puanlarını karşılaştır")
+
+compared_classes = list(dict.fromkeys(
+    [r["class"] for r in original_results]
+    + [r["class"] for r in changed_results]
+))
+chart_data = pd.DataFrame(
+    {
+        "Orijinal (%)": [
+            original_scores[label] * 100 for label in compared_classes
+        ],
+        "Yeni arka plan (%)": [
+            changed_scores[label] * 100 for label in compared_classes
+        ],
+    },
+    index=compared_classes,
+)
+st.bar_chart(chart_data)
+
+# --------------------------------------------------
+# 9. GRAD-CAM
+# --------------------------------------------------
+
+st.header("9. Grad-CAM ile odak bölgelerini görselleştir")
+st.write(
+    "Aynı sınıfı iki görüntüde de incelemek için orijinal görüntünün "
+    "en yüksek puanlı sınıfını hedef olarak kullanıyoruz."
+)
+
+target_class = original_label
+target_index = categories.index(target_class)
+st.info(f"Grad-CAM hedef sınıfı: **{target_class}**")
+
+if st.button("Grad-CAM ısı haritalarını oluştur"):
+    try:
+        with st.spinner("Grad-CAM haritaları hesaplanıyor..."):
+            original_heatmap, original_overlay = make_gradcam_overlay(
+                image, target_index, model, preprocess, device
+            )
+            changed_heatmap, changed_overlay = make_gradcam_overlay(
+                background, target_index, model, preprocess, device
+            )
+            st.session_state["gradcam_data"] = {
+                "key": f"{image_id}:{background_name}:{target_class}",
+                "original_heatmap": original_heatmap,
+                "original_overlay": original_overlay,
+                "changed_heatmap": changed_heatmap,
+                "changed_overlay": changed_overlay,
+            }
+    except Exception as error:
+        st.error(f"Grad-CAM hesaplanamadı: {error}")
+
+current_gradcam_key = f"{image_id}:{background_name}:{target_class}"
+gradcam_data = st.session_state.get("gradcam_data")
+
+if gradcam_data is not None and gradcam_data["key"] == current_gradcam_key:
+    st.subheader("Orijinal görüntü")
+    col1, col2 = st.columns(2)
+    with col1:
+        st.image(
+            gradcam_data["original_heatmap"],
+            caption="Grad-CAM ısı haritası",
+            width="stretch",
+        )
+    with col2:
+        st.image(
+            gradcam_data["original_overlay"],
+            caption="Orijinal görüntü + Grad-CAM",
+            width="stretch",
+        )
+
+    st.subheader("Değiştirilmiş arka plan")
+    col1, col2 = st.columns(2)
+    with col1:
+        st.image(
+            gradcam_data["changed_heatmap"],
+            caption="Grad-CAM ısı haritası",
+            width="stretch",
+        )
+    with col2:
+        st.image(
+            gradcam_data["changed_overlay"],
+            caption="Yeni arka plan + Grad-CAM",
+            width="stretch",
+        )
+
+    st.caption(
+        "Sıcak renkler, hedef sınıfın skoruna daha fazla katkı veren "
+        "bölgeleri yaklaşık olarak gösterir. Isı haritası modelin karar "
+        "mekanizmasının tam açıklaması değildir."
+    )
+
+# --------------------------------------------------
+# 10. TEK GÖRÜNTÜ SONUÇLARINI DIŞA AKTAR
+# --------------------------------------------------
+
+st.header("10. Deney sonuçlarını dışa aktar")
+rows = []
+
+for rank, result in enumerate(original_results, start=1):
+    rows.append({
+        "Görüntü": "Orijinal",
+        "Arka plan": "Orijinal",
+        "Sıra": rank,
+        "Sınıf": result["class"],
+        "Güven puanı (%)": round(result["confidence"] * 100, 4),
+    })
+
+for rank, result in enumerate(changed_results, start=1):
+    rows.append({
+        "Görüntü": "Değiştirilmiş",
+        "Arka plan": background_name,
+        "Sıra": rank,
+        "Sınıf": result["class"],
+        "Güven puanı (%)": round(result["confidence"] * 100, 4),
+    })
+
+results_df = pd.DataFrame(rows)
+st.dataframe(results_df, hide_index=True, width="stretch")
+st.download_button(
+    "Sonuçları CSV olarak indir",
+    data=results_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name="background_bias_results.csv",
+    mime="text/csv",
+)
+
+# --------------------------------------------------
+# 11. BİLİMSEL NOT
+# --------------------------------------------------
+
+st.divider()
+st.subheader("Deney hakkında")
+st.write(
+    "Bu deney, arka plan değişikliğinin sınıflandırma çıktıları ve "
+    "Grad-CAM odak haritaları üzerindeki etkisini incelemeyi amaçlar."
+)
+st.caption(
+    "Arka plan kaldırma işlemi nesnenin kenarlarını değiştirebilir. "
+    "Tek bir görseldeki puan veya ısı haritası değişikliği yanlılığı "
+    "tek başına kanıtlamaz. Daha güvenilir sonuçlar için farklı nesneler, "
+    "birden fazla arka plan ve kontrollü deneyler gerekir."
+)
