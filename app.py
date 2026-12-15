@@ -16,7 +16,10 @@ from models.model_loader import (
 from models.predictor import predict_resnet, predict_vit
 from processing.background import BACKGROUND_COLORS, create_background
 from experiments.experiment import run_background_experiment
-from visualization.explainability import make_gradcam_overlay
+from visualization.explainability import (
+    make_gradcam_overlay,
+    make_attention_rollout_overlay,
+)
 
 # --------------------------------------------------
 # 1. SAYFA AYARLARI VE MODELLER
@@ -386,8 +389,99 @@ if gradcam_data is not None and gradcam_data["key"] == current_gradcam_key:
         "mekanizmasının tam açıklaması değildir."
     )
 
+
 # --------------------------------------------------
-# 10. TEK GÖRÜNTÜ SONUÇLARINI DIŞA AKTAR
+# 10. VIT ATTENTION ROLLOUT
+# --------------------------------------------------
+
+st.header("10. ViT Attention Rollout ile odak bölgelerini görselleştir")
+
+st.write(
+    "ViT-B/16 modelinin orijinal görüntüde ve arka planı "
+    "değiştirilmiş görüntüde hangi bölgelere dikkat ettiğini inceliyoruz."
+)
+
+if st.button("ViT Attention Rollout haritalarını oluştur"):
+
+    try:
+        with st.spinner("ViT Attention Rollout haritaları hesaplanıyor..."):
+
+            original_vit_heatmap, original_vit_overlay = (
+                make_attention_rollout_overlay(
+                    image, vit_model, vit_preprocess, device
+                )
+            )
+
+            changed_vit_heatmap, changed_vit_overlay = (
+                make_attention_rollout_overlay(
+                    background, vit_model, vit_preprocess, device
+                )
+            )
+
+            st.session_state["vit_attention_data"] = {
+                "key": f"{image_id}:{background_name}",
+                "original_heatmap": original_vit_heatmap,
+                "original_overlay": original_vit_overlay,
+                "changed_heatmap": changed_vit_heatmap,
+                "changed_overlay": changed_vit_overlay,
+            }
+
+    except Exception as error:
+        st.error(f"ViT Attention Rollout hesaplanamadı: {error}")
+
+
+current_vit_attention_key = f"{image_id}:{background_name}"
+
+vit_attention_data = st.session_state.get("vit_attention_data")
+
+if (
+    vit_attention_data is not None
+    and vit_attention_data["key"] == current_vit_attention_key
+):
+
+    st.subheader("Orijinal görüntü")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.image(
+            vit_attention_data["original_heatmap"],
+            caption="ViT Attention Rollout ısı haritası",
+            width="stretch",
+        )
+
+    with col2:
+        st.image(
+            vit_attention_data["original_overlay"],
+            caption="Orijinal görüntü + Attention Rollout",
+            width="stretch",
+        )
+
+    st.subheader("Değiştirilmiş arka plan")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.image(
+            vit_attention_data["changed_heatmap"],
+            caption="ViT Attention Rollout ısı haritası",
+            width="stretch",
+        )
+
+    with col2:
+        st.image(
+            vit_attention_data["changed_overlay"],
+            caption="Yeni arka plan + Attention Rollout",
+            width="stretch",
+        )
+
+    st.caption(
+        "Bu haritalar ViT modelinin attention dağılımını gösterir. "
+        "Modelin karar mekanizmasının kesin veya nedensel bir açıklaması değildir."
+    )
+
+# --------------------------------------------------
+# 11. TEK GÖRÜNTÜ SONUÇLARINI DIŞA AKTAR
 # --------------------------------------------------
 
 st.header("10. Deney sonuçlarını dışa aktar")
@@ -421,7 +515,7 @@ st.download_button(
 )
 
 # --------------------------------------------------
-# 11. BİLİMSEL NOT
+# 12. BİLİMSEL NOT
 # --------------------------------------------------
 
 st.divider()
