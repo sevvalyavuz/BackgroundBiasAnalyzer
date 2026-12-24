@@ -16,6 +16,15 @@ from models.model_loader import (
 from models.predictor import predict_resnet, predict_vit
 from processing.background import BACKGROUND_COLORS, create_background
 from experiments.experiment import run_background_experiment
+from experiments.dataset_loader import load_imagenette_samples
+from experiments.dataset_experiment import run_dataset_experiment
+from experiments.metrics import (
+    calculate_model_metrics,
+    calculate_background_metrics,
+    calculate_class_metrics,
+    calculate_bootstrap_metrics,
+    calculate_paired_bootstrap_metrics,
+)
 from visualization.explainability import (
     make_gradcam_overlay,
     make_attention_rollout_overlay,
@@ -49,6 +58,327 @@ if device.type == "cuda":
     st.success(f"GPU aktif: {torch.cuda.get_device_name(0)}")
 else:
     st.info("CPU modu aktif.")
+
+
+# --------------------------------------------------
+# IMAGENETTE ÇOKLU GÖRSEL DENEYİ
+# --------------------------------------------------
+
+st.divider()
+st.header("Imagenette veri seti ile çoklu görsel deneyi")
+
+st.write(
+    "Imagenette veri setinden seçilen görseller üzerinde "
+    "ResNet-50 ve ViT modellerinin arka plan değişikliğine "
+    "verdikleri tepkileri karşılaştır."
+)
+
+samples_per_class = st.selectbox(
+    "Her sınıftan kaç görsel test edilsin?",
+    options=[1, 2, 5, 10],
+    index=0,
+)
+
+if st.button("Imagenette deneyini başlat", type="primary"):
+
+    try:
+        samples = load_imagenette_samples(
+            "dataset/imagenette2-320",
+            samples_per_class=samples_per_class,
+            seed=42,
+        )
+
+        progress = st.progress(0)
+        status = st.empty()
+
+        with st.spinner("Imagenette deneyi çalışıyor..."):
+
+            rembg_session = load_rembg_session()
+
+            resnet_df, vit_df, skipped_df = run_dataset_experiment(
+                samples=samples,
+                background_colors=BACKGROUND_COLORS,
+                resnet_model=model,
+                resnet_preprocess=preprocess,
+                resnet_categories=categories,
+                vit_model=vit_model,
+                vit_preprocess=vit_preprocess,
+                vit_categories=vit_categories,
+                device=device,
+                rembg_session=rembg_session,
+                progress_callback=lambda fraction, message: (
+                    progress.progress(fraction),
+                    status.write(message),
+                ),
+            )
+
+        st.session_state["dataset_experiment_results"] = {
+            "resnet": resnet_df,
+            "vit": vit_df,
+            "skipped": skipped_df,
+        }
+
+        st.success("Imagenette deneyi tamamlandı!")
+
+    except Exception as error:
+        st.error(f"Imagenette deneyi başarısız: {error}")
+
+
+if "dataset_experiment_results" in st.session_state:
+
+    results = st.session_state["dataset_experiment_results"]
+
+    resnet_df = results["resnet"]
+    vit_df = results["vit"]
+    skipped_df = results["skipped"]
+
+    st.subheader("Deney özeti")
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+
+    col1.metric(
+        "Başarılı görsel",
+        resnet_df["Görsel"].nunique(),
+    )
+
+    col2.metric(
+        "Atlanan görsel",
+        len(skipped_df),
+    )
+
+    col3.metric(
+        "ResNet-50 test",
+        len(resnet_df),
+    )
+
+    col4.metric(
+        "ViT-B/16 test",
+        len(vit_df),
+    )
+
+    col5.metric(
+        "Toplam başarılı test",
+        len(resnet_df) + len(vit_df),
+    )
+
+    st.subheader("ResNet-50 sonuçları")
+    st.dataframe(resnet_df, hide_index=True, width="stretch")
+
+    st.subheader("ViT-B/16 sonuçları")
+    st.dataframe(vit_df, hide_index=True, width="stretch")
+
+    # -----------------------------------------------
+    # MODEL PERFORMANS METRİKLERİ
+    # --------------------------------------------------
+
+    st.divider()
+    st.header("Model performans metrikleri")
+
+    resnet_metrics = calculate_model_metrics(resnet_df)
+    vit_metrics = calculate_model_metrics(vit_df)
+
+    metrics_df = pd.DataFrame(
+        [resnet_metrics, vit_metrics],
+        index=["ResNet-50", "ViT-B/16"],
+    )
+
+    st.subheader("Genel performans karşılaştırması")
+    st.dataframe(metrics_df, width="stretch")
+
+    st.subheader("Arka plan rengine göre sonuçlar")
+
+    st.write("**ResNet-50**")
+    st.dataframe(
+        calculate_background_metrics(resnet_df),
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.write("**ViT-B/16**")
+    st.dataframe(
+        calculate_background_metrics(vit_df),
+        hide_index=True,
+        width="stretch",
+    )
+
+    # --------------------------------------------------
+    # ARKA PLAN ETKİSİ GRAFİKLERİ
+    # --------------------------------------------------
+
+    st.divider()
+    st.header("Arka plan değişikliğinin modellere etkisi")
+
+    resnet_background_metrics = calculate_background_metrics(resnet_df)
+    vit_background_metrics = calculate_background_metrics(vit_df)
+
+    st.subheader("ResNet-50")
+
+    st.write("Arka plan rengine göre doğruluk ve tahmin kararsızlığı:")
+    st.bar_chart(
+        resnet_background_metrics.set_index("Arka plan")[
+            ["Accuracy (%)", "Instability (%)"]
+        ]
+    )
+
+    st.write("Gerçek sınıf güvenindeki ortalama değişim:")
+    st.bar_chart(
+        resnet_background_metrics.set_index("Arka plan")[
+            ["Ortalama güven düşüşü (pp)"]
+        ]
+    )
+
+    st.subheader("ViT-B/16")
+
+    st.write("Arka plan rengine göre doğruluk ve tahmin kararsızlığı:")
+    st.bar_chart(
+        vit_background_metrics.set_index("Arka plan")[
+            ["Accuracy (%)", "Instability (%)"]
+        ]
+    )
+
+    st.write("Gerçek sınıf güvenindeki ortalama değişim:")
+    st.bar_chart(
+        vit_background_metrics.set_index("Arka plan")[
+            ["Ortalama güven düşüşü (pp)"]
+        ]
+    )
+
+    # --------------------------------------------------
+    # SINIF BAZLI ANALİZ
+    # --------------------------------------------------
+
+    st.divider()
+    st.header("Sınıf bazında model analizi")
+
+    st.write(
+        "Her sınıfta arka plan değişikliğinin model doğruluğuna, "
+        "tahmin kararlılığına ve gerçek sınıf güvenine etkisi."
+    )
+
+    resnet_class_metrics = calculate_class_metrics(resnet_df)
+    vit_class_metrics = calculate_class_metrics(vit_df)
+
+    st.subheader("ResNet-50 sınıf bazlı sonuçları")
+    st.dataframe(
+        resnet_class_metrics,
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.subheader("ViT-B/16 sınıf bazlı sonuçları")
+    st.dataframe(
+        vit_class_metrics,
+        hide_index=True,
+        width="stretch",
+    )
+    # --------------------------------------------------
+    # SINIF BAZLI GRAFİKLER
+    # --------------------------------------------------
+    st.divider()
+    st.header("Sınıflara göre model davranışlarının karşılaştırılması")
+
+    st.subheader("ResNet-50")
+
+    st.write("Sınıflara göre doğruluk oranı:")
+    st.bar_chart(
+        resnet_class_metrics.set_index("Gerçek sınıf")[
+            ["Baseline Accuracy (%)", "Accuracy (%)"]
+        ]
+    )
+    st.write("Sınıflara göre tahmin kararsızlığı:")
+    st.bar_chart(
+        resnet_class_metrics.set_index("Gerçek sınıf")[
+            ["Instability (%)"]
+        ]
+    )
+    st.subheader("ViT-B/16")
+
+    st.write("Sınıflara göre doğruluk oranı:")
+    st.bar_chart(
+        vit_class_metrics.set_index("Gerçek sınıf")[
+            ["Baseline Accuracy (%)", "Accuracy (%)"]
+        ]
+    )
+
+    st.write("Sınıflara göre tahmin kararsızlığı:")
+    st.bar_chart(
+        vit_class_metrics.set_index("Gerçek sınıf")[
+            ["Instability (%)"]
+        ]
+    )
+
+    
+    if not skipped_df.empty:
+        st.subheader("İşlenemeyen görseller")
+        st.dataframe(skipped_df, hide_index=True, width="stretch")
+
+    combined_df = pd.concat(
+        [
+            resnet_df.assign(Model="ResNet-50"),
+            vit_df.assign(Model="ViT-B/16"),
+        ],
+        ignore_index=True,
+    )
+
+    st.download_button(
+        "Imagenette deney sonuçlarını CSV indir",
+        data=combined_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="imagenette_experiment_results.csv",
+        mime="text/csv",
+        key="imagenette_experiment_csv",
+    )
+
+    st.divider()
+
+    # --------------------------------------------------
+    # BOOTSTRAP GÜVEN ARALIKLARI
+    # --------------------------------------------------
+
+    st.divider()
+    st.header("İstatistiksel güven aralıkları")
+
+    st.write(
+        "Görseller birim alınarak 2000 Bootstrap tekrarıyla "
+        "%95 güven aralıkları hesaplanmıştır."
+    )
+
+    st.subheader("ResNet-50")
+    resnet_bootstrap = calculate_bootstrap_metrics(resnet_df)
+
+    st.dataframe(
+        resnet_bootstrap,
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.subheader("ViT-B/16")
+    vit_bootstrap = calculate_bootstrap_metrics(vit_df)
+
+    st.dataframe(
+        vit_bootstrap,
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.divider()
+
+    st.header("ResNet-50 ve ViT-B/16 eşleştirilmiş istatistiksel karşılaştırması")
+
+    st.write(
+        "İki model arasındaki farklar aynı görseller üzerinden "
+        "eşleştirilmiş Bootstrap yöntemiyle hesaplanmıştır."
+    )
+
+    paired_bootstrap = calculate_paired_bootstrap_metrics(
+        resnet_df,
+        vit_df,
+    )
+
+    st.dataframe(
+        paired_bootstrap,
+        hide_index=True,
+        width="stretch",
+    )
 
 # --------------------------------------------------
 # 2. GÖRÜNTÜ YÜKLE
