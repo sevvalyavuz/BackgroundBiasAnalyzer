@@ -10,6 +10,7 @@ from processing.background import create_background
 
 def _make_dataset_result_row(
     image_path,
+    image_id,
     true_label,
     background_name,
     original_results,
@@ -28,6 +29,7 @@ def _make_dataset_result_row(
     altered_original_top_confidence = altered_scores[original_top]
 
     return {
+        "Görsel ID": image_id,
         "Görsel": Path(image_path).name,
         "Gerçek sınıf": true_label,
         "Arka plan": background_name,
@@ -94,6 +96,7 @@ def run_dataset_experiment(
         image_path = sample["image_path"]
         true_label = sample["label"]
         imagenet_index = sample["imagenet_index"]
+        image_id = sample["image_id"]
 
         try:
             with Image.open(image_path) as opened_image:
@@ -150,6 +153,7 @@ def run_dataset_experiment(
                 image_resnet_rows.append(
                     _make_dataset_result_row(
                         image_path,
+                        image_id,
                         true_label,
                         background_name,
                         resnet_original_results,
@@ -172,6 +176,7 @@ def run_dataset_experiment(
                 image_vit_rows.append(
                     _make_dataset_result_row(
                         image_path,
+                        image_id,
                         true_label,
                         background_name,
                         vit_original_results,
@@ -188,6 +193,7 @@ def run_dataset_experiment(
 
         except Exception as error:
             skipped_rows.append({
+                "Görsel ID": image_id,
                 "Görsel": Path(image_path).name,
                 "Gerçek sınıf": true_label,
                 "Hata": str(error),

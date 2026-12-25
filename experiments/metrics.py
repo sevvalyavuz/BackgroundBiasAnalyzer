@@ -9,7 +9,7 @@ def calculate_model_metrics(results_df):
 
     # Her görselin orijinal tahminini yalnızca bir kez say.
     original_df = results_df.drop_duplicates(
-        subset=["Görsel"]
+        subset=["Görsel ID"]
     )
 
     baseline_accuracy = (
@@ -43,7 +43,7 @@ def calculate_model_metrics(results_df):
             mean_true_class_confidence_drop, 2
         ),
         "Test sayısı": len(results_df),
-        "Görsel sayısı": original_df["Görsel"].nunique(),
+        "Görsel sayısı": original_df["Görsel ID"].nunique(),
     }
 
 
@@ -52,7 +52,7 @@ def calculate_background_metrics(results_df):
         return pd.DataFrame()
 
     summary = results_df.groupby("Arka plan").agg(
-        Test_Sayısı=("Görsel", "count"),
+        Test_Sayısı=("Görsel ID", "count"),
         Accuracy=("Yeni tahmin doğru mu?", "mean"),
         Instability=("Tahmin değişti mi?", "mean"),
         Confidence_Drop=(
@@ -75,13 +75,14 @@ def calculate_background_metrics(results_df):
 
     return summary
 
+
 def calculate_class_metrics(results_df):
     if results_df.empty:
         return pd.DataFrame()
 
     # Her görselin orijinal tahminini bir kez değerlendir.
     original_df = results_df.drop_duplicates(
-        subset=["Görsel"]
+        subset=["Görsel ID"]
     )
 
     baseline = (
@@ -95,7 +96,7 @@ def calculate_class_metrics(results_df):
 
     # Arka plan değişikliklerinden sonraki sonuçlar.
     summary = results_df.groupby("Gerçek sınıf").agg(
-        Görsel_Sayısı=("Görsel", "nunique"),
+        Görsel_Sayısı=("Görsel ID", "nunique"),
         Accuracy=("Yeni tahmin doğru mu?", "mean"),
         Instability=("Tahmin değişti mi?", "mean"),
         Confidence_Drop=(
@@ -118,6 +119,7 @@ def calculate_class_metrics(results_df):
 
     return summary
 
+
 def calculate_bootstrap_metrics(results_df, iterations=2000, seed=42):
     if results_df.empty:
         return pd.DataFrame()
@@ -127,7 +129,7 @@ def calculate_bootstrap_metrics(results_df, iterations=2000, seed=42):
     # Her görselin sonuçlarını birlikte tutuyoruz.
     image_groups = {
         image: group
-        for image, group in results_df.groupby("Görsel")
+        for image, group in results_df.groupby("Görsel ID")
     }
 
     image_ids = list(image_groups.keys())
@@ -192,6 +194,8 @@ def calculate_bootstrap_metrics(results_df, iterations=2000, seed=42):
         })
 
     return pd.DataFrame(rows)
+
+
 def calculate_paired_bootstrap_metrics(
     resnet_df,
     vit_df,
@@ -201,16 +205,14 @@ def calculate_paired_bootstrap_metrics(
     if resnet_df.empty or vit_df.empty:
         return pd.DataFrame()
 
-    import numpy as np
-
     resnet_groups = {
         image: group
-        for image, group in resnet_df.groupby("Görsel")
+        for image, group in resnet_df.groupby("Görsel ID")
     }
 
     vit_groups = {
         image: group
-        for image, group in vit_df.groupby("Görsel")
+        for image, group in vit_df.groupby("Görsel ID")
     }
 
     common_images = sorted(
@@ -265,7 +267,6 @@ def calculate_paired_bootstrap_metrics(
 
     for metric_name, values in differences.items():
         values = np.array(values)
-
         bootstrap_means = []
 
         for _ in range(iterations):
@@ -289,5 +290,245 @@ def calculate_paired_bootstrap_metrics(
                 np.percentile(bootstrap_means, 97.5), 2
             ),
         })
+
+    return pd.DataFrame(rows)
+
+
+def calculate_background_paired_bootstrap_metrics(
+    resnet_df,
+    vit_df,
+    iterations=2000,
+    seed=42,
+):
+    if resnet_df.empty or vit_df.empty:
+        return pd.DataFrame()
+
+    rng = np.random.default_rng(seed)
+
+    common_backgrounds = sorted(
+        set(resnet_df["Arka plan"])
+        & set(vit_df["Arka plan"])
+    )
+
+    rows = []
+
+    for background in common_backgrounds:
+
+        resnet_background = resnet_df[
+            resnet_df["Arka plan"] == background
+        ]
+
+        vit_background = vit_df[
+            vit_df["Arka plan"] == background
+        ]
+
+        resnet_groups = {
+            image: group
+            for image, group in resnet_background.groupby("Görsel ID")
+        }
+
+        vit_groups = {
+            image: group
+            for image, group in vit_background.groupby("Görsel ID")
+        }
+
+        common_images = sorted(
+            set(resnet_groups) & set(vit_groups)
+        )
+
+        number_of_images = len(common_images)
+
+        if number_of_images < 2:
+            continue
+
+        differences = {
+            "Accuracy Difference (ResNet - ViT)": [],
+            "Instability Difference (ResNet - ViT)": [],
+            "Confidence Drop Difference (ResNet - ViT)": [],
+        }
+
+        for image in common_images:
+
+            resnet_image = resnet_groups[image]
+            vit_image = vit_groups[image]
+
+            differences[
+                "Accuracy Difference (ResNet - ViT)"
+            ].append(
+                (
+                    resnet_image["Yeni tahmin doğru mu?"].mean()
+                    - vit_image["Yeni tahmin doğru mu?"].mean()
+                ) * 100
+            )
+
+            differences[
+                "Instability Difference (ResNet - ViT)"
+            ].append(
+                (
+                    resnet_image["Tahmin değişti mi?"].mean()
+                    - vit_image["Tahmin değişti mi?"].mean()
+                ) * 100
+            )
+
+            differences[
+                "Confidence Drop Difference (ResNet - ViT)"
+            ].append(
+                resnet_image[
+                    "Gerçek sınıf güven düşüşü (yüzde puan)"
+                ].mean()
+                - vit_image[
+                    "Gerçek sınıf güven düşüşü (yüzde puan)"
+                ].mean()
+            )
+
+        for metric_name, values in differences.items():
+
+            values = np.array(values)
+            bootstrap_means = []
+
+            for _ in range(iterations):
+
+                sampled_indices = rng.integers(
+                    0,
+                    number_of_images,
+                    size=number_of_images,
+                )
+
+                bootstrap_means.append(
+                    values[sampled_indices].mean()
+                )
+
+            rows.append({
+                "Arka plan": background,
+                "Metrik": metric_name,
+                "Görsel sayısı": number_of_images,
+                "Ortalama fark": round(values.mean(), 2),
+                "Alt %95 güven sınırı": round(
+                    np.percentile(bootstrap_means, 2.5), 2
+                ),
+                "Üst %95 güven sınırı": round(
+                    np.percentile(bootstrap_means, 97.5), 2
+                ),
+            })
+
+    return pd.DataFrame(rows)
+
+
+def calculate_class_paired_bootstrap_metrics(
+    resnet_df,
+    vit_df,
+    iterations=2000,
+    seed=42,
+):
+    if resnet_df.empty or vit_df.empty:
+        return pd.DataFrame()
+
+    rng = np.random.default_rng(seed)
+
+    common_classes = sorted(
+        set(resnet_df["Gerçek sınıf"])
+        & set(vit_df["Gerçek sınıf"])
+    )
+
+    rows = []
+
+    for class_name in common_classes:
+
+        resnet_class = resnet_df[
+            resnet_df["Gerçek sınıf"] == class_name
+        ]
+
+        vit_class = vit_df[
+            vit_df["Gerçek sınıf"] == class_name
+        ]
+
+        resnet_groups = {
+            image: group
+            for image, group in resnet_class.groupby("Görsel ID")
+        }
+
+        vit_groups = {
+            image: group
+            for image, group in vit_class.groupby("Görsel ID")
+        }
+
+        common_images = sorted(
+            set(resnet_groups) & set(vit_groups)
+        )
+
+        number_of_images = len(common_images)
+
+        if number_of_images < 2:
+            continue
+
+        differences = {
+            "Accuracy Difference (ResNet - ViT)": [],
+            "Instability Difference (ResNet - ViT)": [],
+            "Confidence Drop Difference (ResNet - ViT)": [],
+        }
+
+        for image in common_images:
+
+            resnet_image = resnet_groups[image]
+            vit_image = vit_groups[image]
+
+            differences[
+                "Accuracy Difference (ResNet - ViT)"
+            ].append(
+                (
+                    resnet_image["Yeni tahmin doğru mu?"].mean()
+                    - vit_image["Yeni tahmin doğru mu?"].mean()
+                ) * 100
+            )
+
+            differences[
+                "Instability Difference (ResNet - ViT)"
+            ].append(
+                (
+                    resnet_image["Tahmin değişti mi?"].mean()
+                    - vit_image["Tahmin değişti mi?"].mean()
+                ) * 100
+            )
+
+            differences[
+                "Confidence Drop Difference (ResNet - ViT)"
+            ].append(
+                resnet_image[
+                    "Gerçek sınıf güven düşüşü (yüzde puan)"
+                ].mean()
+                - vit_image[
+                    "Gerçek sınıf güven düşüşü (yüzde puan)"
+                ].mean()
+            )
+
+        for metric_name, values in differences.items():
+
+            values = np.array(values)
+            bootstrap_means = []
+
+            for _ in range(iterations):
+
+                sampled_indices = rng.integers(
+                    0,
+                    number_of_images,
+                    size=number_of_images,
+                )
+
+                bootstrap_means.append(
+                    values[sampled_indices].mean()
+                )
+
+            rows.append({
+                "Gerçek sınıf": class_name,
+                "Metrik": metric_name,
+                "Görsel sayısı": number_of_images,
+                "Ortalama fark": round(values.mean(), 2),
+                "Alt %95 güven sınırı": round(
+                    np.percentile(bootstrap_means, 2.5), 2
+                ),
+                "Üst %95 güven sınırı": round(
+                    np.percentile(bootstrap_means, 97.5), 2
+                ),
+            })
 
     return pd.DataFrame(rows)

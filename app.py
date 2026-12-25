@@ -24,6 +24,8 @@ from experiments.metrics import (
     calculate_class_metrics,
     calculate_bootstrap_metrics,
     calculate_paired_bootstrap_metrics,
+    calculate_background_paired_bootstrap_metrics,
+    calculate_class_paired_bootstrap_metrics,
 )
 from visualization.explainability import (
     make_gradcam_overlay,
@@ -138,7 +140,7 @@ if "dataset_experiment_results" in st.session_state:
 
     col1.metric(
         "Başarılı görsel",
-        resnet_df["Görsel"].nunique(),
+        resnet_df["Görsel ID"].nunique(),
     )
 
     col2.metric(
@@ -376,6 +378,51 @@ if "dataset_experiment_results" in st.session_state:
 
     st.dataframe(
         paired_bootstrap,
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.divider()
+
+    st.header("Arka plan renklerine göre model karşılaştırması")
+
+    st.write(
+        "Her arka plan rengi için ResNet-50 ve ViT-B/16 "
+        "sonuçları eşleştirilmiş Bootstrap yöntemiyle "
+        "karşılaştırılmıştır."
+    )
+
+    background_paired_bootstrap = (
+        calculate_background_paired_bootstrap_metrics(
+            resnet_df,
+            vit_df,
+        )
+    )
+
+    st.dataframe(
+        background_paired_bootstrap,
+        hide_index=True,
+        width="stretch",
+    )
+
+    st.divider()
+
+    st.header("Sınıflara göre eşleştirilmiş model karşılaştırması")
+
+    st.write(
+        "Her nesne sınıfında ResNet-50 ve ViT-B/16 sonuçları "
+        "eşleştirilmiş Bootstrap yöntemiyle karşılaştırılmıştır."
+    )
+
+    class_paired_bootstrap = (
+        calculate_class_paired_bootstrap_metrics(
+            resnet_df,
+            vit_df,
+        )
+    )
+
+    st.dataframe(
+        class_paired_bootstrap,
         hide_index=True,
         width="stretch",
     )

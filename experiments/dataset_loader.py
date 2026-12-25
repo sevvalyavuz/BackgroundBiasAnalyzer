@@ -72,6 +72,7 @@ def load_imagenette_samples(
                 "class_id": class_id,
                 "label": IMAGENETTE_LABELS[class_id],
                 "imagenet_index": IMAGENETTE_IMAGENET_INDICES[class_id],
+                "image_id": Path(image_path).relative_to(val_path).as_posix(),
             })
 
     return selected_samples
