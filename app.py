@@ -32,6 +32,24 @@ from visualization.explainability import (
     make_attention_rollout_overlay,
 )
 
+
+@st.cache_data(show_spinner=False)
+def _load_mask_audit_samples(dataset_path):
+    return load_imagenette_samples(
+        dataset_path,
+        samples_per_class=2,
+        seed=42,
+    )
+
+
+@st.cache_data(show_spinner=False)
+def _cached_mask_audit_cutout(image_bytes, _rembg_session):
+    with Image.open(BytesIO(image_bytes)) as opened_image:
+        image = opened_image.convert("RGB")
+
+    return remove(image, session=_rembg_session).convert("RGBA")
+
+
 # --------------------------------------------------
 # 1. SAYFA AYARLARI VE MODELLER
 # --------------------------------------------------
@@ -442,6 +460,77 @@ if "dataset_experiment_results" in st.session_state:
         hide_index=True,
         width="stretch",
     )
+
+# --------------------------------------------------
+# SEGMENTASYON MASKELERİNİN GÖRSEL DENETİMİ
+# --------------------------------------------------
+
+st.divider()
+st.header("Segmentasyon Maskelerinin Görsel Denetimi")
+st.caption(
+    "Bu bölüm maskeleri insan tarafından görsel olarak incelemek içindir; "
+    "segmentasyon kalitesinin kesin ölçümü değildir."
+)
+
+show_mask_audit = st.checkbox(
+    "Imagenette doğrulama kümesinden denetim örneklerini göster "
+    "(sınıf başına 2 görsel)",
+    key="show_mask_audit",
+)
+
+if show_mask_audit:
+    try:
+        audit_samples = _load_mask_audit_samples("dataset/imagenette2-320")
+        rembg_session = load_rembg_session()
+
+        st.write(f"Denetim için seçilen görsel sayısı: {len(audit_samples)}")
+
+        samples_by_class = {}
+        for sample in audit_samples:
+            samples_by_class.setdefault(sample["class_id"], []).append(sample)
+
+        for class_id, class_samples in samples_by_class.items():
+            class_label = class_samples[0]["label"]
+            with st.expander(
+                f"{class_label} ({class_id}) — {len(class_samples)} görsel",
+                expanded=False,
+            ):
+                for sample in class_samples:
+                    with open(sample["image_path"], "rb") as image_file:
+                        image_bytes = image_file.read()
+
+                    with Image.open(BytesIO(image_bytes)) as opened_image:
+                        original_image = opened_image.convert("RGB")
+
+                    cutout = _cached_mask_audit_cutout(
+                        image_bytes,
+                        rembg_session,
+                    )
+                    alpha_mask = cutout.getchannel("A")
+
+                    original_col, cutout_col, mask_col = st.columns(3)
+                    original_col.image(
+                        original_image,
+                        caption="Orijinal görsel",
+                        width="stretch",
+                    )
+                    cutout_col.image(
+                        cutout,
+                        caption="Arka planı kaldırılmış nesne",
+                        width="stretch",
+                    )
+                    mask_col.image(
+                        alpha_mask,
+                        caption="Alpha maskesi",
+                        width="stretch",
+                    )
+                    st.caption(
+                        f"Sınıf: {sample['label']} · "
+                        f"Görsel ID: {sample['image_id']}"
+                    )
+
+    except Exception as error:
+        st.error(f"Maske denetim görselleri yüklenemedi: {error}")
 
 # --------------------------------------------------
 # 2. GÖRÜNTÜ YÜKLE
