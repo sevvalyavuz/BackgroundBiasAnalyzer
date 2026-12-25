@@ -5,7 +5,7 @@ import pandas as pd
 from PIL import Image
 from rembg import remove
 
-from processing.background import create_background
+from processing.background import create_background, calculate_mask_diagnostics
 
 
 def _make_dataset_result_row(
@@ -18,6 +18,7 @@ def _make_dataset_result_row(
     altered_results,
     altered_scores,
     true_category,
+    mask_diagnostics,
 ):
     original_top = original_results[0]["class"]
     altered_top = altered_results[0]["class"]
@@ -33,6 +34,7 @@ def _make_dataset_result_row(
         "Görsel": Path(image_path).name,
         "Gerçek sınıf": true_label,
         "Arka plan": background_name,
+        **mask_diagnostics,
 
         "Orijinal tahmin": original_top,
         "Yeni tahmin": altered_top,
@@ -132,6 +134,7 @@ def run_dataset_experiment(
                 image,
                 session=rembg_session,
             ).convert("RGBA")
+            mask_diagnostics = calculate_mask_diagnostics(cutout)
 
             # Her görselin sonuçlarını önce geçici listelerde tut.
             image_resnet_rows = []
@@ -161,6 +164,7 @@ def run_dataset_experiment(
                         resnet_results,
                         resnet_scores,
                         resnet_true_category,
+                        mask_diagnostics,
                     )
                 )
 
@@ -184,6 +188,7 @@ def run_dataset_experiment(
                         vit_results,
                         vit_scores,
                         vit_true_category,
+                        mask_diagnostics,
                     )
                 )
 

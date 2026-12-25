@@ -169,6 +169,22 @@ if "dataset_experiment_results" in st.session_state:
     st.subheader("ViT-B/16 sonuçları")
     st.dataframe(vit_df, hide_index=True, width="stretch")
 
+    st.subheader("Görsel başına maske tanıları")
+    mask_diagnostics_df = (
+        resnet_df[
+            [
+                "Görsel ID",
+                "Görsel",
+                "Gerçek sınıf",
+                "Ön plan oranı (%)",
+                "Yarı saydam piksel oranı (%)",
+            ]
+        ]
+        .drop_duplicates(subset=["Görsel ID"])
+        .reset_index(drop=True)
+    )
+    st.dataframe(mask_diagnostics_df, hide_index=True, width="stretch")
+
     # -----------------------------------------------
     # MODEL PERFORMANS METRİKLERİ
     # --------------------------------------------------

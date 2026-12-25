@@ -10,6 +10,23 @@ BACKGROUND_COLORS = {
 }
 
 
+def calculate_mask_diagnostics(cutout):
+    alpha_histogram = cutout.getchannel("A").histogram()
+    total_pixels = cutout.width * cutout.height
+
+    foreground_pixels = sum(alpha_histogram[129:])
+    semi_transparent_pixels = sum(alpha_histogram[1:255])
+
+    return {
+        "Ön plan oranı (%)": round(
+            foreground_pixels / total_pixels * 100, 4
+        ),
+        "Yarı saydam piksel oranı (%)": round(
+            semi_transparent_pixels / total_pixels * 100, 4
+        ),
+    }
+
+
 def create_background(cutout, color):
     background = Image.new("RGB", cutout.size, color)
     background.paste(cutout, mask=cutout.getchannel("A"))
