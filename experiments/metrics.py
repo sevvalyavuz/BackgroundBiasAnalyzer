@@ -532,3 +532,433 @@ def calculate_class_paired_bootstrap_metrics(
             })
 
     return pd.DataFrame(rows)
+
+
+def _group_image_rows_by_class(results_df, expected_classes=None):
+    if results_df.empty:
+        raise ValueError("Sınıf tabakalı Bootstrap için başarılı sonuç yok.")
+
+    image_groups_by_class = {}
+
+    for image_id, image_rows in results_df.groupby("Görsel ID", sort=True):
+        classes = image_rows["Gerçek sınıf"].dropna().unique()
+
+        if len(classes) != 1:
+            raise ValueError(
+                f"Görsel ID '{image_id}' tek bir gerçek sınıfa ait olmalı."
+            )
+
+        class_name = classes[0]
+        image_groups_by_class.setdefault(class_name, {})[image_id] = image_rows
+
+    observed_classes = set(image_groups_by_class)
+    if expected_classes is None:
+        expected_classes = sorted(observed_classes)
+    else:
+        expected_classes = sorted(set(expected_classes))
+
+    unexpected_classes = observed_classes - set(expected_classes)
+    if unexpected_classes:
+        raise ValueError(
+            "Beklenmeyen gerçek sınıflar bulundu: "
+            + ", ".join(sorted(unexpected_classes))
+        )
+
+    missing_classes = set(expected_classes) - observed_classes
+    if missing_classes:
+        raise ValueError(
+            "Başarılı görseli olmayan sınıflar: "
+            + ", ".join(sorted(missing_classes))
+        )
+
+    return {
+        class_name: image_groups_by_class[class_name]
+        for class_name in expected_classes
+    }
+
+
+def _draw_stratified_image_ids(image_ids_by_class, rng):
+    sampled_ids_by_class = {}
+
+    for class_name, image_ids in image_ids_by_class.items():
+        if not image_ids:
+            raise ValueError(
+                f"'{class_name}' sınıfında örneklenecek başarılı görsel yok."
+            )
+
+        sampled_indices = rng.integers(
+            0,
+            len(image_ids),
+            size=len(image_ids),
+        )
+        sampled_ids_by_class[class_name] = [
+            image_ids[index] for index in sampled_indices
+        ]
+
+    return sampled_ids_by_class
+
+
+def _stratified_bootstrap_summary(
+    metric_values_by_class,
+    iterations,
+    rng,
+    estimate_column,
+):
+    class_names = list(next(iter(metric_values_by_class.values())))
+    image_ids_by_class = {
+        class_name: list(
+            next(iter(metric_values_by_class.values()))[class_name]
+        )
+        for class_name in class_names
+    }
+
+    bootstrap_values = {
+        metric_name: np.empty(iterations, dtype=float)
+        for metric_name in metric_values_by_class
+    }
+    point_estimates = {
+        metric_name: np.mean([
+            value
+            for class_name in class_names
+            for value in values_by_class[class_name].values()
+        ])
+        for metric_name, values_by_class in metric_values_by_class.items()
+    }
+
+    for iteration in range(iterations):
+        sampled_ids_by_class = _draw_stratified_image_ids(
+            image_ids_by_class,
+            rng,
+        )
+
+        for metric_name, values_by_class in metric_values_by_class.items():
+            sampled_values = [
+                values_by_class[class_name][image_id]
+                for class_name, sampled_ids in sampled_ids_by_class.items()
+                for image_id in sampled_ids
+            ]
+            bootstrap_values[metric_name][iteration] = np.mean(sampled_values)
+
+    rows = []
+    for metric_name, samples in bootstrap_values.items():
+        rows.append({
+            "Metrik": metric_name,
+            estimate_column: round(point_estimates[metric_name], 2),
+            "Alt %95 güven sınırı": round(
+                np.percentile(samples, 2.5), 2
+            ),
+            "Üst %95 güven sınırı": round(
+                np.percentile(samples, 97.5), 2
+            ),
+        })
+
+    return pd.DataFrame(rows)
+
+
+def _single_model_image_metric_values(image_groups_by_class):
+    values = {
+        "Baseline Accuracy (%)": {},
+        "Altered Accuracy (%)": {},
+        "Prediction Instability (%)": {},
+        "Mean True-class Confidence Drop (pp)": {},
+    }
+
+    for class_name, image_groups in image_groups_by_class.items():
+        for metric_name in values:
+            values[metric_name][class_name] = {}
+
+        for image_id, image_rows in image_groups.items():
+            values["Baseline Accuracy (%)"][class_name][image_id] = (
+                image_rows["Orijinal tahmin doğru mu?"].iloc[0] * 100
+            )
+            values["Altered Accuracy (%)"][class_name][image_id] = (
+                image_rows["Yeni tahmin doğru mu?"].mean() * 100
+            )
+            values["Prediction Instability (%)"][class_name][image_id] = (
+                image_rows["Tahmin değişti mi?"].mean() * 100
+            )
+            values[
+                "Mean True-class Confidence Drop (pp)"
+            ][class_name][image_id] = image_rows[
+                "Gerçek sınıf güven düşüşü (yüzde puan)"
+            ].mean()
+
+    return values
+
+
+def _paired_image_metric_differences(
+    image_pairs_by_class,
+    resnet_groups,
+    vit_groups,
+):
+    differences = {
+        "Accuracy Difference (ResNet - ViT)": {},
+        "Instability Difference (ResNet - ViT)": {},
+        "Confidence Drop Difference (ResNet - ViT)": {},
+    }
+
+    for class_name, image_ids in image_pairs_by_class.items():
+        for metric_name in differences:
+            differences[metric_name][class_name] = {}
+
+        for image_id in image_ids:
+            resnet_image = resnet_groups[class_name][image_id]
+            vit_image = vit_groups[class_name][image_id]
+
+            differences[
+                "Accuracy Difference (ResNet - ViT)"
+            ][class_name][image_id] = (
+                resnet_image["Yeni tahmin doğru mu?"].mean()
+                - vit_image["Yeni tahmin doğru mu?"].mean()
+            ) * 100
+
+            differences[
+                "Instability Difference (ResNet - ViT)"
+            ][class_name][image_id] = (
+                resnet_image["Tahmin değişti mi?"].mean()
+                - vit_image["Tahmin değişti mi?"].mean()
+            ) * 100
+
+            differences[
+                "Confidence Drop Difference (ResNet - ViT)"
+            ][class_name][image_id] = (
+                resnet_image[
+                    "Gerçek sınıf güven düşüşü (yüzde puan)"
+                ].mean()
+                - vit_image[
+                    "Gerçek sınıf güven düşüşü (yüzde puan)"
+                ].mean()
+            )
+
+    return differences
+
+
+def _paired_image_groups_by_class(
+    resnet_df,
+    vit_df,
+    expected_classes=None,
+    background=None,
+):
+    if background is not None:
+        resnet_df = resnet_df[resnet_df["Arka plan"] == background]
+        vit_df = vit_df[vit_df["Arka plan"] == background]
+
+    resnet_groups = _group_image_rows_by_class(resnet_df)
+    vit_groups = _group_image_rows_by_class(vit_df)
+
+    resnet_classes = set(resnet_groups)
+    vit_classes = set(vit_groups)
+    if expected_classes is None:
+        expected_classes = sorted(resnet_classes & vit_classes)
+    else:
+        expected_classes = sorted(set(expected_classes))
+
+    paired_ids_by_class = {}
+    for class_name in expected_classes:
+        resnet_ids = set(resnet_groups.get(class_name, {}))
+        vit_ids = set(vit_groups.get(class_name, {}))
+        common_ids = sorted(resnet_ids & vit_ids)
+
+        if not common_ids:
+            raise ValueError(
+                f"'{class_name}' sınıfında iki model için ortak başarılı "
+                "Görsel ID bulunamadı."
+            )
+
+        paired_ids_by_class[class_name] = common_ids
+
+    resnet_paired_groups = {
+        class_name: {
+            image_id: resnet_groups[class_name][image_id]
+            for image_id in image_ids
+        }
+        for class_name, image_ids in paired_ids_by_class.items()
+    }
+    vit_paired_groups = {
+        class_name: {
+            image_id: vit_groups[class_name][image_id]
+            for image_id in image_ids
+        }
+        for class_name, image_ids in paired_ids_by_class.items()
+    }
+
+    return paired_ids_by_class, resnet_paired_groups, vit_paired_groups
+
+
+def calculate_stratified_bootstrap_metrics(
+    results_df,
+    iterations=2000,
+    seed=42,
+    expected_classes=None,
+):
+    image_groups_by_class = _group_image_rows_by_class(
+        results_df,
+        expected_classes=expected_classes,
+    )
+    metric_values = _single_model_image_metric_values(image_groups_by_class)
+
+    return _stratified_bootstrap_summary(
+        metric_values,
+        iterations,
+        np.random.default_rng(seed),
+        "Ortalama",
+    )
+
+
+def calculate_stratified_paired_bootstrap_metrics(
+    resnet_df,
+    vit_df,
+    iterations=2000,
+    seed=42,
+    expected_classes=None,
+):
+    image_pairs_by_class, resnet_groups, vit_groups = (
+        _paired_image_groups_by_class(
+            resnet_df,
+            vit_df,
+            expected_classes=expected_classes,
+        )
+    )
+    metric_values = _paired_image_metric_differences(
+        image_pairs_by_class,
+        resnet_groups,
+        vit_groups,
+    )
+
+    return _stratified_bootstrap_summary(
+        metric_values,
+        iterations,
+        np.random.default_rng(seed),
+        "Ortalama fark",
+    )
+
+
+def calculate_stratified_background_paired_bootstrap_metrics(
+    resnet_df,
+    vit_df,
+    iterations=2000,
+    seed=42,
+    expected_classes=None,
+):
+    if resnet_df.empty or vit_df.empty:
+        raise ValueError(
+            "Arka plan karşılaştırması için iki modelde de başarılı sonuç yok."
+        )
+
+    common_backgrounds = sorted(
+        set(resnet_df["Arka plan"]) & set(vit_df["Arka plan"])
+    )
+    if not common_backgrounds:
+        raise ValueError("İki model için ortak arka plan sonucu bulunamadı.")
+
+    image_pairs_by_class, resnet_groups, vit_groups = (
+        _paired_image_groups_by_class(
+            resnet_df,
+            vit_df,
+            expected_classes=expected_classes,
+        )
+    )
+
+    metric_values_by_background = {}
+    for background in common_backgrounds:
+        background_resnet_groups = {}
+        background_vit_groups = {}
+
+        for class_name, image_ids in image_pairs_by_class.items():
+            background_resnet_groups[class_name] = {}
+            background_vit_groups[class_name] = {}
+
+            for image_id in image_ids:
+                resnet_rows = resnet_groups[class_name][image_id]
+                vit_rows = vit_groups[class_name][image_id]
+                resnet_background_rows = resnet_rows[
+                    resnet_rows["Arka plan"] == background
+                ]
+                vit_background_rows = vit_rows[
+                    vit_rows["Arka plan"] == background
+                ]
+
+                if resnet_background_rows.empty or vit_background_rows.empty:
+                    raise ValueError(
+                        f"'{image_id}' için '{background}' arka planında "
+                        "iki modelin de başarılı sonucu bulunmalı."
+                    )
+
+                background_resnet_groups[class_name][image_id] = (
+                    resnet_background_rows
+                )
+                background_vit_groups[class_name][image_id] = (
+                    vit_background_rows
+                )
+
+        metric_values_by_background[background] = (
+            _paired_image_metric_differences(
+                image_pairs_by_class,
+                background_resnet_groups,
+                background_vit_groups,
+            )
+        )
+
+    rng = np.random.default_rng(seed)
+    image_ids_by_class = {
+        class_name: list(image_ids)
+        for class_name, image_ids in image_pairs_by_class.items()
+    }
+    bootstrap_values = {
+        (background, metric_name): np.empty(iterations, dtype=float)
+        for background, metrics in metric_values_by_background.items()
+        for metric_name in metrics
+    }
+    point_estimates = {
+        (background, metric_name): np.mean([
+            value
+            for class_name in image_pairs_by_class
+            for value in values_by_class[class_name].values()
+        ])
+        for background, metrics in metric_values_by_background.items()
+        for metric_name, values_by_class in metrics.items()
+    }
+
+    for iteration in range(iterations):
+        # Aynı ID örneklemi altı arka planın tamamında ortak kullanılır.
+        sampled_ids_by_class = _draw_stratified_image_ids(
+            image_ids_by_class,
+            rng,
+        )
+
+        for background, metrics in metric_values_by_background.items():
+            for metric_name, values_by_class in metrics.items():
+                sampled_values = [
+                    values_by_class[class_name][image_id]
+                    for class_name, sampled_ids in sampled_ids_by_class.items()
+                    for image_id in sampled_ids
+                ]
+                bootstrap_values[(background, metric_name)][iteration] = (
+                    np.mean(sampled_values)
+                )
+
+    number_of_images = sum(
+        len(image_ids)
+        for image_ids in image_pairs_by_class.values()
+    )
+
+    rows = []
+    for background in common_backgrounds:
+        for metric_name in metric_values_by_background[background]:
+            samples = bootstrap_values[(background, metric_name)]
+            rows.append({
+                "Arka plan": background,
+                "Metrik": metric_name,
+                "Görsel sayısı": number_of_images,
+                "Ortalama fark": round(
+                    point_estimates[(background, metric_name)], 2
+                ),
+                "Alt %95 güven sınırı": round(
+                    np.percentile(samples, 2.5), 2
+                ),
+                "Üst %95 güven sınırı": round(
+                    np.percentile(samples, 97.5), 2
+                ),
+            })
+
+    return pd.DataFrame(rows)

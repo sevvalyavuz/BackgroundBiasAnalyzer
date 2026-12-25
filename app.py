@@ -16,7 +16,7 @@ from models.model_loader import (
 from models.predictor import predict_resnet, predict_vit
 from processing.background import BACKGROUND_COLORS, create_background
 from experiments.experiment import run_background_experiment
-from experiments.dataset_loader import load_imagenette_samples
+from experiments.dataset_loader import IMAGENETTE_LABELS, load_imagenette_samples
 from experiments.dataset_experiment import run_dataset_experiment
 from experiments.metrics import (
     calculate_model_metrics,
@@ -26,6 +26,9 @@ from experiments.metrics import (
     calculate_paired_bootstrap_metrics,
     calculate_background_paired_bootstrap_metrics,
     calculate_class_paired_bootstrap_metrics,
+    calculate_stratified_bootstrap_metrics,
+    calculate_stratified_paired_bootstrap_metrics,
+    calculate_stratified_background_paired_bootstrap_metrics,
 )
 from visualization.explainability import (
     make_gradcam_overlay,
@@ -460,6 +463,125 @@ if "dataset_experiment_results" in st.session_state:
         hide_index=True,
         width="stretch",
     )
+
+    st.divider()
+    st.header("Sınıf tabakalı Bootstrap analizleri")
+    st.write(
+        "Bu yeni analizler her sınıftan o sınıfta başarılı olan benzersiz "
+        "Görsel ID sayısı kadar, sınıf içinde yerine koyarak örnekler. "
+        "Bir görsel seçildiğinde o görselin arka plan sonuçları birlikte "
+        "tutulur; model karşılaştırmalarında ortak ID'ler kullanılır."
+    )
+    st.caption(
+        "Aralıklar yalnızca başarılı örnekler üzerinden hesaplanır ve "
+        "seçilmiş Imagenette sınıfları içindeki görsel örnekleme "
+        "belirsizliğini gösterir."
+    )
+
+    expected_classes = set(IMAGENETTE_LABELS.values())
+    expected_classes.update(resnet_df.get("Gerçek sınıf", []))
+    expected_classes.update(vit_df.get("Gerçek sınıf", []))
+    if not skipped_df.empty and "Gerçek sınıf" in skipped_df.columns:
+        expected_classes.update(skipped_df["Gerçek sınıf"].dropna())
+    expected_classes = sorted(expected_classes)
+
+    def successful_ids_by_class(results_df):
+        if results_df.empty:
+            return {}
+        return (
+            results_df.groupby("Gerçek sınıf")["Görsel ID"]
+            .apply(set)
+            .to_dict()
+        )
+
+    resnet_ids_by_class = successful_ids_by_class(resnet_df)
+    vit_ids_by_class = successful_ids_by_class(vit_df)
+    class_count_rows = []
+    for class_name in expected_classes:
+        resnet_ids = resnet_ids_by_class.get(class_name, set())
+        vit_ids = vit_ids_by_class.get(class_name, set())
+        class_count_rows.append({
+            "Gerçek sınıf": class_name,
+            "ResNet-50 başarılı görsel": len(resnet_ids),
+            "ViT-B/16 başarılı görsel": len(vit_ids),
+            "Eşleştirilmiş başarılı görsel": len(resnet_ids & vit_ids),
+        })
+
+    class_count_df = pd.DataFrame(class_count_rows)
+    st.subheader("Sınıf başına başarılı benzersiz görsel sayısı")
+    st.dataframe(class_count_df, hide_index=True, width="stretch")
+
+    class_count_values = (
+        class_count_df.drop(columns=["Gerçek sınıf"])
+        if not class_count_df.empty
+        else pd.DataFrame()
+    )
+    counts_differ_between_classes = (
+        not class_count_values.empty
+        and class_count_values.nunique(axis=0).gt(1).any()
+    )
+    model_counts_differ_within_class = (
+        not class_count_values.empty
+        and class_count_values.nunique(axis=1).gt(1).any()
+    )
+    if counts_differ_between_classes or model_counts_differ_within_class:
+        st.warning(
+            "Başarılı görsel sayıları sınıflar arasında eşit değil. "
+            "Her sınıf kendi mevcut başarılı ID sayısı kadar örneklenecek; "
+            "eksik örnekler başka sınıflardan tamamlanmayacak."
+        )
+
+    try:
+        st.subheader(
+            "Sınıf tabakalı Bootstrap – Genel model metrikleri"
+        )
+        st.write(
+            "Her model için mevcut nokta tahminleri korunur; yalnızca "
+            "yüzde 95 güven aralığı sınıf içinde tabakalı örneklenir."
+        )
+
+        stratified_resnet = calculate_stratified_bootstrap_metrics(
+            resnet_df,
+            expected_classes=expected_classes,
+        )
+        stratified_vit = calculate_stratified_bootstrap_metrics(
+            vit_df,
+            expected_classes=expected_classes,
+        )
+        st.write("**ResNet-50**")
+        st.dataframe(stratified_resnet, hide_index=True, width="stretch")
+        st.write("**ViT-B/16**")
+        st.dataframe(stratified_vit, hide_index=True, width="stretch")
+
+        st.subheader(
+            "Sınıf tabakalı Bootstrap – Genel ResNet–ViT karşılaştırması"
+        )
+        stratified_paired = calculate_stratified_paired_bootstrap_metrics(
+            resnet_df,
+            vit_df,
+            expected_classes=expected_classes,
+        )
+        st.dataframe(stratified_paired, hide_index=True, width="stretch")
+
+        st.subheader(
+            "Sınıf tabakalı Bootstrap – Arka plan rengine göre "
+            "ResNet–ViT karşılaştırması"
+        )
+        stratified_background_paired = (
+            calculate_stratified_background_paired_bootstrap_metrics(
+                resnet_df,
+                vit_df,
+                expected_classes=expected_classes,
+            )
+        )
+        st.dataframe(
+            stratified_background_paired,
+            hide_index=True,
+            width="stretch",
+        )
+
+    except ValueError as error:
+        st.warning(f"Sınıf tabakalı Bootstrap hesaplanamadı: {error}")
 
 # --------------------------------------------------
 # SEGMENTASYON MASKELERİNİN GÖRSEL DENETİMİ
