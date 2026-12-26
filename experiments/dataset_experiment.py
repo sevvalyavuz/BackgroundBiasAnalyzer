@@ -44,32 +44,21 @@ def _make_dataset_result_row(
 
         "Tahmin değişti mi?": original_top != altered_top,
 
-        "Orijinal güven (%)": round(
-            original_top_confidence * 100, 2
-        ),
+        "Orijinal güven (%)": original_top_confidence * 100,
 
-        "Yeni güven (%)": round(
-            altered_results[0]["confidence"] * 100, 2
-        ),
+        "Yeni güven (%)": altered_results[0]["confidence"] * 100,
 
-        "Gerçek sınıfın orijinal güveni (%)": round(
-            original_true_confidence * 100, 2
-        ),
+        "Gerçek sınıfın orijinal güveni (%)": original_true_confidence * 100,
 
-        "Gerçek sınıfın yeni güveni (%)": round(
-            altered_true_confidence * 100, 2
-        ),
+        "Gerçek sınıfın yeni güveni (%)": altered_true_confidence * 100,
 
-        "Gerçek sınıf güven düşüşü (yüzde puan)": round(
-            (original_true_confidence - altered_true_confidence) * 100,
-            2,
-        ),
+        "Gerçek sınıf güven düşüşü (yüzde puan)": (
+            original_true_confidence - altered_true_confidence
+        ) * 100,
 
-        "Orijinal tahmin güven düşüşü (yüzde puan)": round(
-            (original_top_confidence - altered_original_top_confidence)
-            * 100,
-            2,
-        ),
+        "Orijinal tahmin güven düşüşü (yüzde puan)": (
+            original_top_confidence - altered_original_top_confidence
+        ) * 100,
     }
 
 

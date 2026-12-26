@@ -1,4 +1,6 @@
-torch
-torchvision
+# Install a matching CPU/CUDA torch + torchvision pair separately; see README.txt.
 streamlit
 pillow
+pandas
+numpy
+rembg[cpu]

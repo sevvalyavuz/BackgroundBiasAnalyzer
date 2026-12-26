@@ -29,11 +29,25 @@ from experiments.metrics import (
     calculate_stratified_bootstrap_metrics,
     calculate_stratified_paired_bootstrap_metrics,
     calculate_stratified_background_paired_bootstrap_metrics,
+    calculate_background_max_t_bootstrap_metrics,
 )
 from visualization.explainability import (
     make_gradcam_overlay,
     make_attention_rollout_overlay,
 )
+
+
+DATASET_CONFIDENCE_COLUMN_CONFIG = {
+    column: st.column_config.NumberColumn(format="%.2f")
+    for column in (
+        "Orijinal güven (%)",
+        "Yeni güven (%)",
+        "Gerçek sınıfın orijinal güveni (%)",
+        "Gerçek sınıfın yeni güveni (%)",
+        "Gerçek sınıf güven düşüşü (yüzde puan)",
+        "Orijinal tahmin güven düşüşü (yüzde puan)",
+    )
+}
 
 
 @st.cache_data(show_spinner=False)
@@ -99,7 +113,7 @@ st.write(
 samples_per_class = st.selectbox(
     "Her sınıftan kaç görsel test edilsin?",
     options=[1, 2, 5, 10],
-    index=0,
+    index=3,
 )
 
 if st.button("Imagenette deneyini başlat", type="primary"):
@@ -185,10 +199,20 @@ if "dataset_experiment_results" in st.session_state:
     )
 
     st.subheader("ResNet-50 sonuçları")
-    st.dataframe(resnet_df, hide_index=True, width="stretch")
+    st.dataframe(
+        resnet_df,
+        hide_index=True,
+        width="stretch",
+        column_config=DATASET_CONFIDENCE_COLUMN_CONFIG,
+    )
 
     st.subheader("ViT-B/16 sonuçları")
-    st.dataframe(vit_df, hide_index=True, width="stretch")
+    st.dataframe(
+        vit_df,
+        hide_index=True,
+        width="stretch",
+        column_config=DATASET_CONFIDENCE_COLUMN_CONFIG,
+    )
 
     st.subheader("Görsel başına maske tanıları")
     mask_diagnostics_df = (
@@ -531,6 +555,37 @@ if "dataset_experiment_results" in st.session_state:
             "eksik örnekler başka sınıflardan tamamlanmayacak."
         )
 
+    minimum_successful_stratum_size = (
+        int(class_count_values.min().min())
+        if not class_count_values.empty
+        else 0
+    )
+    show_stratified_intervals = minimum_successful_stratum_size >= 2
+    if minimum_successful_stratum_size == 1:
+        st.warning(
+            "En az bir sınıfta yalnızca bir başarılı ID var. Bu sınıf için "
+            "Bootstrap tekrarları aynı ID'yi yeniden seçer ve belirsizliği "
+            "tahmin edemez. Stratified Bootstrap ve MaxT nokta tahminleri "
+            "gösterilecek; güven aralıkları belirsizlik tahmini olarak "
+            "gösterilmeyecek."
+        )
+    elif minimum_successful_stratum_size == 2:
+        st.info(
+            "En az bir sınıfta yalnızca iki başarılı ID var. Stratified "
+            "Bootstrap ve MaxT hesaplanabilir, ancak aralıklar çok küçük "
+            "örnekleme dayandığından dikkatle yorumlanmalıdır."
+        )
+
+    stratified_ci_columns = [
+        "Alt %95 güven sınırı",
+        "Üst %95 güven sınırı",
+    ]
+
+    def stratified_table_for_display(results_df):
+        if show_stratified_intervals:
+            return results_df
+        return results_df.drop(columns=stratified_ci_columns, errors="ignore")
+
     try:
         st.subheader(
             "Sınıf tabakalı Bootstrap – Genel model metrikleri"
@@ -549,9 +604,17 @@ if "dataset_experiment_results" in st.session_state:
             expected_classes=expected_classes,
         )
         st.write("**ResNet-50**")
-        st.dataframe(stratified_resnet, hide_index=True, width="stretch")
+        st.dataframe(
+            stratified_table_for_display(stratified_resnet),
+            hide_index=True,
+            width="stretch",
+        )
         st.write("**ViT-B/16**")
-        st.dataframe(stratified_vit, hide_index=True, width="stretch")
+        st.dataframe(
+            stratified_table_for_display(stratified_vit),
+            hide_index=True,
+            width="stretch",
+        )
 
         st.subheader(
             "Sınıf tabakalı Bootstrap – Genel ResNet–ViT karşılaştırması"
@@ -561,7 +624,11 @@ if "dataset_experiment_results" in st.session_state:
             vit_df,
             expected_classes=expected_classes,
         )
-        st.dataframe(stratified_paired, hide_index=True, width="stretch")
+        st.dataframe(
+            stratified_table_for_display(stratified_paired),
+            hide_index=True,
+            width="stretch",
+        )
 
         st.subheader(
             "Sınıf tabakalı Bootstrap – Arka plan rengine göre "
@@ -575,13 +642,58 @@ if "dataset_experiment_results" in st.session_state:
             )
         )
         st.dataframe(
-            stratified_background_paired,
+            stratified_table_for_display(stratified_background_paired),
             hide_index=True,
             width="stretch",
         )
 
     except ValueError as error:
         st.warning(f"Sınıf tabakalı Bootstrap hesaplanamadı: {error}")
+
+    st.divider()
+    st.header(
+        "MaxT sınıf tabakalı Bootstrap — 18 karşılaştırma için "
+        "eşzamanlı %95 güven aralıkları"
+    )
+    st.write(
+        "Bu tablo altı arka plan rengi ve üç metrikten oluşan 18 "
+        "ResNet–ViT farkını tek bir aile olarak değerlendirir. Noktasal "
+        "Bootstrap aralıkları her karşılaştırmayı ayrı ele alır; MaxT "
+        "aralıkları ortak Bootstrap tekrarlarından yaklaşık aile düzeyinde "
+        "%95 kapsama hedefler. Bu kapsama kesin bir garanti değildir."
+    )
+
+    if not skipped_df.empty:
+        st.warning(
+            f"{len(skipped_df)} görsel deneyde atlandı. MaxT tablosu yalnızca "
+            "iki modelde de altı arka plan kaydı tam olan başarılı Görsel "
+            "ID'leri kullanır."
+        )
+
+    try:
+        max_t_background_paired = calculate_background_max_t_bootstrap_metrics(
+            resnet_df,
+            vit_df,
+            expected_classes=expected_classes,
+            expected_backgrounds=list(BACKGROUND_COLORS),
+        )
+        if not show_stratified_intervals:
+            max_t_background_paired = max_t_background_paired.drop(
+                columns=[
+                    "Bootstrap SE",
+                    "MaxT kritik değeri (q95)",
+                    "Alt %95 eşzamanlı güven sınırı",
+                    "Üst %95 eşzamanlı güven sınırı",
+                ],
+                errors="ignore",
+            )
+        st.dataframe(
+            max_t_background_paired,
+            hide_index=True,
+            width="stretch",
+        )
+    except ValueError as error:
+        st.warning(f"MaxT analizi hesaplanamadı: {error}")
 
 # --------------------------------------------------
 # SEGMENTASYON MASKELERİNİN GÖRSEL DENETİMİ

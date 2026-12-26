@@ -534,9 +534,23 @@ def calculate_class_paired_bootstrap_metrics(
     return pd.DataFrame(rows)
 
 
+def _validate_image_ids(results_df):
+    if "Görsel ID" not in results_df.columns:
+        raise ValueError("Sonuçlarda 'Görsel ID' sütunu bulunmalı.")
+
+    image_ids = results_df["Görsel ID"]
+    missing_image_ids = image_ids.isna() | (
+        image_ids.astype("string").str.strip() == ""
+    )
+    if missing_image_ids.any():
+        raise ValueError("Boş veya NaN Görsel ID değerleri bulunamaz.")
+
+
 def _group_image_rows_by_class(results_df, expected_classes=None):
     if results_df.empty:
         raise ValueError("Sınıf tabakalı Bootstrap için başarılı sonuç yok.")
+
+    _validate_image_ids(results_df)
 
     image_groups_by_class = {}
 
@@ -960,5 +974,265 @@ def calculate_stratified_background_paired_bootstrap_metrics(
                     np.percentile(samples, 97.5), 2
                 ),
             })
+
+    return pd.DataFrame(rows)
+
+
+def calculate_background_max_t_bootstrap_metrics(
+    resnet_df,
+    vit_df,
+    iterations=2000,
+    seed=42,
+    expected_classes=None,
+    expected_backgrounds=None,
+):
+    """Return MaxT simultaneous CIs for six backgrounds and three metrics."""
+    if resnet_df.empty or vit_df.empty:
+        raise ValueError(
+            "MaxT analizi için iki modelde de başarılı sonuç bulunmalı."
+        )
+    if iterations < 2:
+        raise ValueError("MaxT Bootstrap için en az iki tekrar gerekli.")
+
+    for model_name, results_df in (
+        ("ResNet-50", resnet_df),
+        ("ViT-B/16", vit_df),
+    ):
+        if "Görsel ID" not in results_df.columns:
+            raise ValueError(
+                f"{model_name} sonuçlarında 'Görsel ID' sütunu bulunmalı."
+            )
+
+        image_ids = results_df["Görsel ID"]
+        missing_image_ids = image_ids.isna() | (
+            image_ids.astype("string").str.strip() == ""
+        )
+        if missing_image_ids.any():
+            raise ValueError(
+                f"{model_name} sonuçlarında boş/NaN Görsel ID bulunamaz."
+            )
+
+    common_backgrounds = set(resnet_df["Arka plan"]) & set(vit_df["Arka plan"])
+    if expected_backgrounds is None:
+        expected_backgrounds = sorted(common_backgrounds)
+    else:
+        expected_backgrounds = sorted(set(expected_backgrounds))
+
+    if len(expected_backgrounds) != 6:
+        raise ValueError(
+            "MaxT ailesi için tam olarak altı arka plan rengi bekleniyor."
+        )
+
+    expected_background_set = set(expected_backgrounds)
+    if (
+        set(resnet_df["Arka plan"]) != expected_background_set
+        or set(vit_df["Arka plan"]) != expected_background_set
+    ):
+        raise ValueError(
+            "Her iki modelde de altı beklenen arka plan rengi bulunmalı; "
+            "eksik veya beklenmeyen renk kaydı var."
+        )
+
+    if expected_classes is None:
+        expected_classes = sorted(
+            set(resnet_df["Gerçek sınıf"])
+            | set(vit_df["Gerçek sınıf"])
+        )
+    else:
+        expected_classes = sorted(set(expected_classes))
+
+    resnet_groups = _group_image_rows_by_class(
+        resnet_df,
+        expected_classes=expected_classes,
+    )
+    vit_groups = _group_image_rows_by_class(
+        vit_df,
+        expected_classes=expected_classes,
+    )
+
+    resnet_ids = {
+        image_id
+        for image_groups in resnet_groups.values()
+        for image_id in image_groups
+    }
+    vit_ids = {
+        image_id
+        for image_groups in vit_groups.values()
+        for image_id in image_groups
+    }
+    if resnet_ids != vit_ids:
+        resnet_only = sorted(resnet_ids - vit_ids)
+        vit_only = sorted(vit_ids - resnet_ids)
+        raise ValueError(
+            "ResNet ve ViT Görsel ID kümeleri eşleşmiyor. "
+            f"Yalnız ResNet: {resnet_only[:3]}; "
+            f"yalnız ViT: {vit_only[:3]}."
+        )
+
+    image_pairs_by_class, resnet_groups, vit_groups = (
+        _paired_image_groups_by_class(
+            resnet_df,
+            vit_df,
+            expected_classes=expected_classes,
+        )
+    )
+
+    for model_name, grouped_results in (
+        ("ResNet-50", resnet_groups),
+        ("ViT-B/16", vit_groups),
+    ):
+        for class_name, image_groups in grouped_results.items():
+            for image_id, image_rows in image_groups.items():
+                background_counts = image_rows["Arka plan"].value_counts()
+                has_complete_backgrounds = (
+                    len(image_rows) == len(expected_backgrounds)
+                    and set(background_counts.index) == expected_background_set
+                    and bool((background_counts == 1).all())
+                )
+                if not has_complete_backgrounds:
+                    raise ValueError(
+                        f"{model_name} için '{image_id}' ({class_name}) "
+                        "görselinde altı arka planın her biri tam bir kez "
+                        "bulunmalı."
+                    )
+
+    metric_names = [
+        "Accuracy Difference (ResNet - ViT)",
+        "Instability Difference (ResNet - ViT)",
+        "Confidence Drop Difference (ResNet - ViT)",
+    ]
+    metric_values_by_background = {}
+
+    for background in expected_backgrounds:
+        background_resnet_groups = {
+            class_name: {
+                image_id: image_rows[
+                    image_rows["Arka plan"] == background
+                ]
+                for image_id, image_rows in image_groups.items()
+            }
+            for class_name, image_groups in resnet_groups.items()
+        }
+        background_vit_groups = {
+            class_name: {
+                image_id: image_rows[
+                    image_rows["Arka plan"] == background
+                ]
+                for image_id, image_rows in image_groups.items()
+            }
+            for class_name, image_groups in vit_groups.items()
+        }
+        metric_values_by_background[background] = (
+            _paired_image_metric_differences(
+                image_pairs_by_class,
+                background_resnet_groups,
+                background_vit_groups,
+            )
+        )
+
+    comparisons = [
+        (background, metric_name)
+        for background in expected_backgrounds
+        for metric_name in metric_names
+    ]
+    point_estimates = np.array([
+        np.mean([
+            value
+            for class_name in image_pairs_by_class
+            for value in metric_values_by_background[background][metric_name][
+                class_name
+            ].values()
+        ])
+        for background, metric_name in comparisons
+    ], dtype=float)
+
+    image_ids_by_class = {
+        class_name: list(image_ids)
+        for class_name, image_ids in image_pairs_by_class.items()
+    }
+    bootstrap_estimates = np.empty(
+        (iterations, len(comparisons)),
+        dtype=float,
+    )
+    rng = np.random.default_rng(seed)
+
+    for iteration in range(iterations):
+        sampled_ids_by_class = _draw_stratified_image_ids(
+            image_ids_by_class,
+            rng,
+        )
+
+        for column_index, (background, metric_name) in enumerate(comparisons):
+            values_by_class = metric_values_by_background[background][metric_name]
+            # Keep this as a list: repeated bootstrap ID draws retain their weight.
+            sampled_values = [
+                values_by_class[class_name][image_id]
+                for class_name, sampled_ids in sampled_ids_by_class.items()
+                for image_id in sampled_ids
+            ]
+            bootstrap_estimates[iteration, column_index] = np.mean(sampled_values)
+
+    if not np.all(np.isfinite(bootstrap_estimates)):
+        raise ValueError("MaxT Bootstrap tekrarlarında sonlu olmayan değer var.")
+
+    standard_errors = np.std(bootstrap_estimates, axis=0, ddof=1)
+    standardized_deviations = np.zeros_like(bootstrap_estimates)
+
+    for column_index, standard_error in enumerate(standard_errors):
+        if np.isclose(standard_error, 0.0, rtol=0.0, atol=1e-12):
+            bootstrap_column = bootstrap_estimates[:, column_index]
+            constant_distribution = np.allclose(
+                bootstrap_column,
+                bootstrap_column[0],
+                rtol=0.0,
+                atol=1e-12,
+            )
+            consistent_with_point = np.isclose(
+                bootstrap_column[0],
+                point_estimates[column_index],
+                rtol=0.0,
+                atol=1e-12,
+            )
+            if not constant_distribution or not consistent_with_point:
+                background, metric_name = comparisons[column_index]
+                raise ValueError(
+                    "Standart hata sıfır olduğu halde Bootstrap dağılımı "
+                    "nokta tahminiyle sabit ve tutarlı değil: "
+                    f"{background} / {metric_name}."
+                )
+            continue
+
+        standardized_deviations[:, column_index] = (
+            bootstrap_estimates[:, column_index]
+            - point_estimates[column_index]
+        ) / standard_error
+
+    max_t_statistics = np.max(np.abs(standardized_deviations), axis=1)
+    critical_value = float(np.percentile(max_t_statistics, 95))
+    number_of_images = sum(
+        len(image_ids)
+        for image_ids in image_pairs_by_class.values()
+    )
+
+    rows = []
+    for column_index, (background, metric_name) in enumerate(comparisons):
+        estimate = point_estimates[column_index]
+        standard_error = standard_errors[column_index]
+        rows.append({
+            "Arka plan": background,
+            "Metrik": metric_name,
+            "Görsel sayısı": number_of_images,
+            "Ortalama fark": round(estimate, 2),
+            "Bootstrap SE": round(standard_error, 4),
+            "MaxT kritik değeri (q95)": round(critical_value, 4),
+            "Alt %95 eşzamanlı güven sınırı": round(
+                estimate - critical_value * standard_error,
+                2,
+            ),
+            "Üst %95 eşzamanlı güven sınırı": round(
+                estimate + critical_value * standard_error,
+                2,
+            ),
+        })
 
     return pd.DataFrame(rows)
